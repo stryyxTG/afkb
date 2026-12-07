@@ -11,6 +11,7 @@ from tglol.db import (
     clear_worker_activity, get_account, get_worker, init_db, record_issue_delivery, record_worker_delivery,
     record_worker_request, revoke_worker_access, save_worker, worker_activity_stats, list_worker_deliveries,
     issued_activity_count,
+    set_account_stage,
 )
 from tglol.handlers import AccessMiddleware, _give_out_accounts
 from tglol.worker_admin import (
@@ -71,6 +72,7 @@ class WorkerAccessTests(unittest.IsolatedAsyncioTestCase):
         record_issue_delivery(self.config, account_id)
         request = record_worker_request(self.config, 2, 1, first_name="Member", username="member")
         record_worker_delivery(self.config, request, get_account(self.config, account_id))
+        set_account_stage(self.config, account_id, "issued")
         object.__setattr__(self.config, "workers_enabled", False)
         message = SimpleNamespace(answer=AsyncMock(), answer_document=AsyncMock())
         await send_delivery_report(message, self.config)
@@ -123,6 +125,7 @@ class WorkerAccessTests(unittest.IsolatedAsyncioTestCase):
         account_id = self.add_account("40001")
         request_id = record_worker_request(self.config, 2, 1)
         record_worker_delivery(self.config, request_id, get_account(self.config, account_id))
+        set_account_stage(self.config, account_id, "issued")
         deliveries = list_worker_deliveries(self.config)
         self.assertEqual(len(deliveries), 1)
         self.assertEqual((deliveries[0].phone, deliveries[0].worker_id), ("40001", 2))
@@ -160,7 +163,9 @@ class WorkerAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("@test_worker", markup.inline_keyboard[0][0].text)
         self.grant(username="<bad>")
         request = record_worker_request(self.config, 2, 1)
-        record_worker_delivery(self.config, request, get_account(self.config, self.add_account("40001")))
+        account_id = self.add_account("40001")
+        record_worker_delivery(self.config, request, get_account(self.config, account_id))
+        set_account_stage(self.config, account_id, "issued")
         text, _ = listing(self.config, statistics=True)
         self.assertIn("&lt;bad&gt;", text)
         self.assertNotIn("<bad>", text)

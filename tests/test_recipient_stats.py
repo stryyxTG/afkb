@@ -10,6 +10,7 @@ from tglol.db import (
     connect, get_account, get_worker, init_db, list_worker_deliveries,
     record_worker_request, record_worker_delivery, clear_worker_activity,
     revoke_worker_access, save_worker,
+    set_account_stage,
 )
 from tglol.worker_admin import (
     recipients_listing, recipient_numbers_listing, stats_command, router,
@@ -25,6 +26,7 @@ class RecipientStatsTests(unittest.IsolatedAsyncioTestCase):
         request = record_worker_request(self.config, uid, 1, first_name="Name", username=username)
         account = get_account(self.config, self.add_account(phone))
         record_worker_delivery(self.config, request, account)
+        set_account_stage(self.config, account.id, "issued")
         return request, account
 
     def test_nonworker_delivery_survives_restart_with_workers_disabled(self):
@@ -67,6 +69,8 @@ class RecipientStatsTests(unittest.IsolatedAsyncioTestCase):
                     username="legacy", remaining_limit=0, created_by=1)
         request = record_worker_request(self.config, 2, 1)
         record_worker_delivery(self.config, request, get_account(self.config, self.add_account("12345")))
+        with connect(self.config) as connection:
+            connection.execute("UPDATE accounts SET account_stage = 'issued'")
         revoke_worker_access(self.config, 2)
         self.assertIsNone(get_worker(self.config, 2))
         text, _ = recipients_listing(self.config)
@@ -76,6 +80,11 @@ class RecipientStatsTests(unittest.IsolatedAsyncioTestCase):
         request = record_worker_request(self.config, 2, 400, first_name="Name")
         phones = [f"1234567{i:08d}" for i in range(400)]
         with connect(self.config) as connection:
+            connection.executemany(
+                "INSERT INTO accounts (id, session_path, json_source, source_type, account_stage, status, created_at, updated_at) "
+                "VALUES (?, 'test.session', 'test', 'test', 'issued', 'active', '', '')",
+                [(i,) for i in range(400)],
+            )
             connection.executemany(
                 "INSERT INTO worker_deliveries (activity_id, worker_id, account_id, phone) VALUES (?, 2, ?, ?)",
                 [(request, i, phone) for i, phone in enumerate(phones)],

@@ -11,10 +11,12 @@ from tglol.db import (
     record_worker_request, set_account_stage, claim_accounts_for_worker,
     count_accounts_by_stage, list_worker_deliveries,
     record_failure_recipient, clear_worker_activity,
+    delete_account_row,
 )
 from tglol.failure_reports import PendingProof, request_failure_proof, receive_failure_proof, show_failure_proof
 from tglol.handlers import _clean_issueable_accounts, _origin_stage
 from tglol.keyboards import common_storage_sections_menu, accounts_page_keyboard
+from tglol.worker_admin import recipients_listing, recipient_numbers_listing, delivery_report_text
 
 
 class FailureReportTests(unittest.IsolatedAsyncioTestCase):
@@ -160,6 +162,43 @@ class FailureReportTests(unittest.IsolatedAsyncioTestCase):
         clear_worker_activity(self.config)
         self.assertTrue(can_report_failure(self.config, account_id, 2))
         self.assertFalse(can_report_failure(self.config, account_id, 3))
+
+    def test_failed_account_disappears_from_all_success_reports_but_keeps_audit(self):
+        account_id = self.delivered()
+        self.assertIn("12345678901", delivery_report_text(self.config))
+        begin_failure_report(self.config, account_id, 2, -100123, 50)
+        report = pending_failure_report(self.config, 2, -100123)
+        finish_failure_report(self.config, report["id"], "proof", "photo")
+        self.assertEqual(delivery_report_text(self.config), "")
+        self.assertEqual(delivery_report_text(self.config, 2), "")
+        self.assertIn("Аккаунтов: 0", recipients_listing(self.config)[0])
+        self.assertNotIn("12345678901", recipient_numbers_listing(self.config, 2)[0])
+        self.assertEqual(len(list_worker_deliveries(self.config)), 1)
+        delete_account_row(self.config, account_id)
+        self.assertEqual(delivery_report_text(self.config), "")
+
+    def test_return_to_clean_excludes_old_delivery_from_every_report(self):
+        account_id = self.delivered()
+        set_account_stage(self.config, account_id, "nereg")
+        self.assertEqual(delivery_report_text(self.config), "")
+        self.assertIn("Аккаунтов: 0", recipients_listing(self.config)[0])
+        self.assertNotIn("12345678901", recipient_numbers_listing(self.config, 2)[0])
+        delete_account_row(self.config, account_id)
+        self.assertEqual(delivery_report_text(self.config), "")
+
+    def test_success_reports_keep_only_issued_accounts_and_deduplicate_txt(self):
+        account_id = self.delivered()
+        failed_id = self.delivered("12345678902")
+        clean_id = self.delivered("12345678903")
+        set_account_stage(self.config, failed_id, "failed")
+        set_account_stage(self.config, clean_id, "nereg")
+        request = record_worker_request(self.config, 2, 1)
+        record_worker_delivery(self.config, request, get_account(self.config, account_id))
+        report = delivery_report_text(self.config)
+        self.assertEqual(report.count("12345678901"), 1)
+        self.assertNotIn("12345678902", report)
+        self.assertNotIn("12345678903", report)
+        self.assertIn("Аккаунтов: 1", recipients_listing(self.config)[0])
 
 
 if __name__ == "__main__":

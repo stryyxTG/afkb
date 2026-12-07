@@ -83,7 +83,7 @@ def listing(config: Config, page: int = 0, *, statistics: bool = False):
 def recipient_deliveries(config: Config):
     """Keep one entry per account and recipient, including legacy deliveries."""
     recipients = {}
-    for item in list_worker_deliveries(config):
+    for item in list_worker_deliveries(config, successful_only=True):
         recipients.setdefault(item.worker_id, {})[item.account_id] = item
     return recipients
 
@@ -159,7 +159,8 @@ def _delivery_worker_label(delivery) -> str:
 
 
 def delivery_report_text(config: Config, user_id: int | None = None) -> str:
-    deliveries = list_worker_deliveries(config, user_id)
+    deliveries = list_worker_deliveries(config, user_id, successful_only=True)
+    deliveries = list({(item.worker_id, item.account_id): item for item in deliveries}.values())
     if not deliveries:
         return ""
     lines = ["\u0420\u0435\u0430\u043b\u044c\u043d\u043e \u0432\u044b\u0434\u0430\u043d\u043d\u044b\u0435 \u043d\u043e\u043c\u0435\u0440\u0430", ""]

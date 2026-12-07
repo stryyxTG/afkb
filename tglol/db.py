@@ -1023,8 +1023,18 @@ def record_worker_delivery(config: Config, request_id: int, account: Account | N
             )
 
 
-def list_worker_deliveries(config: Config, user_id: int | None = None) -> list[WorkerDelivery]:
-    clauses = "WHERE d.worker_id = ?" if user_id is not None else ""
+def list_worker_deliveries(
+    config: Config, user_id: int | None = None, *, successful_only: bool = False,
+) -> list[WorkerDelivery]:
+    filters = ["d.worker_id = ?"] if user_id is not None else []
+    if successful_only:
+        # This report describes successful issued accounts, not the raw audit
+        # log. Joining current storage also prevents deleted failures reappearing.
+        filters.extend([
+            "a.account_stage = 'issued'",
+            "NOT EXISTS (SELECT 1 FROM failure_reports f WHERE f.account_id = d.account_id AND f.file_id IS NOT NULL)",
+        ])
+    clauses = "WHERE " + " AND ".join(filters) if filters else ""
     params: tuple[int, ...] = (user_id,) if user_id is not None else ()
     with connect(config) as connection:
         rows = connection.execute(
@@ -1036,6 +1046,7 @@ def list_worker_deliveries(config: Config, user_id: int | None = None) -> list[W
             FROM worker_deliveries d
             LEFT JOIN workers w ON w.user_id = d.worker_id
             LEFT JOIN stats_users s ON s.user_id = d.worker_id
+            LEFT JOIN accounts a ON a.id = d.account_id
             {clauses}
             ORDER BY d.id
             """,
