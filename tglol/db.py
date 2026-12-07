@@ -70,6 +70,22 @@ CREATE TABLE IF NOT EXISTS issue_activity (
     account_id INTEGER PRIMARY KEY,
     delivered_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS failure_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    prompt_id INTEGER NOT NULL,
+    phone TEXT,
+    file_id TEXT,
+    media_type TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS failure_recipients (
+    account_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (account_id, user_id)
+);
 
 """
 
@@ -258,7 +274,7 @@ def init_db(config: Config) -> None:
         ]
         issued_phones = [
             row["phone"] for row in connection.execute(
-                "SELECT phone FROM accounts WHERE account_stage = 'issued'"
+                "SELECT phone FROM accounts WHERE account_stage IN ('issued', 'failed')"
             ).fetchall()
         ]
         connection.execute(
@@ -467,13 +483,13 @@ def claim_accounts_for_worker(
             placeholders = ",".join("?" for _ in unique_ids)
             rows = connection.execute(
                 f"SELECT * FROM accounts WHERE id IN ({placeholders}) "
-                "AND account_stage NOT IN ('issued', 'processing') AND status = 'active'",
+                "AND account_stage NOT IN ('issued', 'processing', 'failed') AND status = 'active'",
                 unique_ids,
             ).fetchall()
         busy_phone_keys = {
             key
             for row in connection.execute(
-                "SELECT phone FROM accounts WHERE account_stage IN ('issued', 'processing')"
+                "SELECT phone FROM accounts WHERE account_stage IN ('issued', 'processing', 'failed')"
             ).fetchall()
             if (key := _phone_key(row["phone"]))
         }
@@ -526,7 +542,7 @@ def claim_accounts_for_worker(
             UPDATE accounts
             SET account_stage = ?, registration_service = NULL,
                 registration_services = NULL, updated_at = datetime('now')
-            WHERE id IN ({claimed_placeholders}) AND account_stage NOT IN ('issued', 'processing') AND status = 'active'
+            WHERE id IN ({claimed_placeholders}) AND account_stage NOT IN ('issued', 'processing', 'failed') AND status = 'active'
             """,
             [reserve_stage, *claimed_ids],
         )
@@ -780,7 +796,7 @@ def set_account_stage(
     registration_service: str | None = None,
     registration_services=None,
 ) -> None:
-    if account_stage not in {"nereg", "reg", "processing", "issued"}:
+    if account_stage not in {"nereg", "reg", "processing", "issued", "failed"}:
         raise ValueError("unknown account stage")
     if account_stage == "reg":
         if registration_services is None and registration_service is not None:
@@ -846,7 +862,7 @@ def delete_accounts_by_stage(
     clauses: list[str] = []
     params: list[Any] = []
     if account_stage is not None:
-        if account_stage not in {"nereg", "reg", "processing", "issued"}:
+        if account_stage not in {"nereg", "reg", "processing", "issued", "failed"}:
             raise ValueError("unknown account stage")
         clauses.append("account_stage = ?")
         params.append(account_stage)
@@ -882,6 +898,80 @@ def issued_activity_count(config: Config) -> int:
     with connect(config) as connection:
         row = connection.execute("SELECT COUNT(*) AS total FROM issue_activity").fetchone()
     return int(row["total"])
+
+
+def can_report_failure(config: Config, account_id: int, user_id: int) -> bool:
+    with connect(config) as connection:
+        return connection.execute(
+            "SELECT 1 FROM accounts a WHERE a.id = ? AND a.account_stage IN ('issued', 'processing') "
+            "AND (EXISTS (SELECT 1 FROM worker_deliveries d WHERE d.account_id = a.id AND d.worker_id = ?) "
+            "OR EXISTS (SELECT 1 FROM failure_recipients r WHERE r.account_id = a.id AND r.user_id = ?))",
+            (account_id, user_id, user_id),
+        ).fetchone() is not None
+
+
+def record_failure_recipient(config: Config, account_id: int, user_id: int) -> None:
+    """Keep proof eligibility independent of statistics resets."""
+    with connect(config) as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO failure_recipients (account_id, user_id) VALUES (?, ?)",
+            (account_id, user_id),
+        )
+
+
+def begin_failure_report(config: Config, account_id: int, user_id: int, chat_id: int, prompt_id: int) -> None:
+    with connect(config) as connection:
+        connection.execute(
+            "INSERT INTO failure_reports (account_id, user_id, chat_id, prompt_id, phone) "
+            "SELECT id, ?, ?, ?, phone FROM accounts WHERE id = ? "
+            "ON CONFLICT(account_id) DO UPDATE SET user_id=excluded.user_id, "
+            "chat_id=excluded.chat_id, prompt_id=excluded.prompt_id WHERE failure_reports.file_id IS NULL",
+            (user_id, chat_id, prompt_id, account_id),
+        )
+
+
+def pending_failure_report(config: Config, user_id: int, chat_id: int, reply_id: int | None = None):
+    with connect(config) as connection:
+        rows = connection.execute(
+            "SELECT * FROM failure_reports WHERE user_id = ? AND chat_id = ? AND file_id IS NULL "
+            + ("AND prompt_id = ?" if reply_id is not None else ""),
+            (user_id, chat_id, reply_id) if reply_id is not None else (user_id, chat_id),
+        ).fetchall()
+    return dict(rows[0]) if len(rows) == 1 else None
+
+
+def get_failure_report(config: Config, account_id: int):
+    with connect(config) as connection:
+        row = connection.execute(
+            "SELECT * FROM failure_reports WHERE account_id = ? AND file_id IS NOT NULL", (account_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def cancel_failure_report(config: Config, report_id: int) -> None:
+    with connect(config) as connection:
+        connection.execute("DELETE FROM failure_reports WHERE id = ? AND file_id IS NULL", (report_id,))
+
+
+def finish_failure_report(config: Config, report_id: int, file_id: str, media_type: str) -> bool:
+    with connect(config) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        report = connection.execute(
+            "SELECT * FROM failure_reports WHERE id = ? AND file_id IS NULL", (report_id,)
+        ).fetchone()
+        if not report:
+            return False
+        updated = connection.execute(
+            "UPDATE accounts SET account_stage = 'failed', updated_at = datetime('now') "
+            "WHERE id = ? AND account_stage IN ('issued', 'processing')", (report["account_id"],)
+        )
+        if not updated.rowcount:
+            return False
+        connection.execute(
+            "UPDATE failure_reports SET file_id = ?, media_type = ? WHERE id = ?",
+            (file_id, media_type, report_id),
+        )
+        return True
 
 
 def record_worker_request(

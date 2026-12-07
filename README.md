@@ -98,3 +98,11 @@ Only accounts with a successfully delivered code count. Repeated codes for the s
 Statistics can be reset for one worker or everyone (also via `/reset`), with confirmation. Reset preserves access and accounts; pending requests from before the reset do not repopulate the cleared statistics. Revoking a worker preserves their statistics. Data is stored in SQLite and survives restarts. Existing delivery records remain visible; historical deliveries that were never linked to a recipient cannot be attributed retroactively.
 
 In a batch, each account moves to `issued` only after its code is delivered. Accounts still awaiting a code stay reserved; those without a delivered code return to their original stage when the watcher finishes (normally after 10 minutes).
+
+## Failed accounts and proof
+
+After code delivery, a **Не встал** button appears below the repeat-code button. Only the recipient can use it. The bot asks for a screenshot as a reply to its prompt; photos and image documents are supported. Replying `/cancel` cancels the report. With several pending reports, reply to the corresponding prompt so the screenshot is linked to the right number.
+
+Once proof is received, the bot saves its Telegram file ID and moves the account to **Хранилище → Не встал**. The session and JSON stay on disk. Failed accounts are excluded from clean storage and automatic issuance, including duplicate copies of the same phone number. Every administrator receives the screenshot and phone number in a private message. Administrators must have started the bot and allow messages from it. If private delivery fails, proof remains available using **Посмотреть пруф** in the account card. Pending reports and submitted proof survive restarts. Existing delivery statistics remain unchanged.
+
+The failed section supports pagination, session/JSON downloads, ZIP export and deletion like the issued section. Group members should reply directly to the proof prompt so the bot can receive the screenshot even with Telegram privacy mode enabled.

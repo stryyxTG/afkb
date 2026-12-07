@@ -91,6 +91,8 @@ def _origin_stage(origin: str) -> str | None:
         return "clean"
     if origin == "common_issued":
         return "issued"
+    if origin == "common_failed":
+        return "failed"
     return None
 
 
@@ -99,6 +101,8 @@ def _origin_to_stage_filter(origin: str) -> tuple[str, str]:
         return "clean", "all"
     if origin == "common_issued":
         return "issued", "all"
+    if origin == "common_failed":
+        return "failed", "all"
     return "clean", "all"
 
 
@@ -162,16 +166,19 @@ def account_detail_menu(
     builder.button(text="Получить секретное число", callback_data=f"account:telegram_code:{account_id}")
     builder.button(text="Скачать session", callback_data=f"accounts:file:session:{account_id}")
     builder.button(text="Скачать JSON", callback_data=f"accounts:file:json:{account_id}")
+    if account_stage == "failed":
+        builder.button(text="Посмотреть пруф", callback_data=f"account:failure_proof:{account_id}")
     builder.button(text="Удалить аккаунт", callback_data=f"account:delete_ask:{account_id}:{origin}:{ref_id}:{page}")
     builder.button(text="Назад", callback_data=back)
     builder.adjust(1)
     return builder.as_markup()
 
 
-def common_storage_sections_menu(*, clean_count: int, issued_count: int = 0) -> InlineKeyboardMarkup:
+def common_storage_sections_menu(*, clean_count: int, issued_count: int = 0, failed_count: int = 0) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text=f"Чистые · {clean_count}", callback_data="accounts:page:common_clean:0:0")
     builder.button(text=f"Выданные · {issued_count}", callback_data="accounts:page:common_issued:0:0")
+    builder.button(text=f"Не встал · {failed_count}", callback_data="accounts:page:common_failed:0:0")
     builder.button(text="Назад", callback_data="accounts:menu")
     builder.adjust(1)
     return builder.as_markup()

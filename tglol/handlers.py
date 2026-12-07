@@ -22,6 +22,7 @@ from telethon.errors import SessionPasswordNeededError
 
 from tglol.config import Config
 from tglol.db import (
+    record_failure_recipient,
     add_account,
     get_worker,
     update_worker_identity,
@@ -349,13 +350,13 @@ async def _resolve_worker_identity(bot: Bot, config: Config, user_id: int) -> tu
 
 
 def _is_issueable_account(account) -> bool:
-    return account.status == "active" and account.account_stage not in {"issued", "processing"}
+    return account.status == "active" and account.account_stage not in {"issued", "processing", "failed"}
 
 
 def _clean_issueable_accounts(config: Config) -> list:
     return [
         account
-        for account in list_accounts_by_scope(config, excluded_account_stage=("issued", "processing"))
+        for account in list_accounts_by_scope(config, excluded_account_stage=("issued", "processing", "failed"))
         if _is_issueable_account(account)
     ]
 
@@ -371,6 +372,8 @@ def _origin_stage(origin: str) -> str | None:
         return "clean"
     if origin == "common_issued":
         return "issued"
+    if origin == "common_failed":
+        return "failed"
     return None
 
 
@@ -379,10 +382,12 @@ def _origin_service_filters(origin: str) -> tuple[str | None, str | None]:
 
 
 def _origin_is_valid(origin: str) -> bool:
-    return origin in {"common", "common_clean", "common_issued"}
+    return origin in {"common", "common_clean", "common_issued", "common_failed"}
 
 
 def _origin_for_account(account) -> str:
+    if account.account_stage == "failed":
+        return "common_failed"
     if account.account_stage == "issued":
         return "common_issued"
     return "common"
@@ -393,6 +398,8 @@ def _stage_title(stage: str) -> str:
         return "Чистые"
     if stage == "issued":
         return "Выданные"
+    if stage == "failed":
+        return "Не встал"
     if stage == "all":
         return "Все аккаунты"
     return "Неизвестный раздел"
@@ -408,6 +415,8 @@ def _stage_filter_title(
     if stage == "clean":
         return _stage_title(stage)
     if stage == "issued":
+        return _stage_title(stage)
+    if stage == "failed":
         return _stage_title(stage)
     filter_label = service_filter_label(registration_service, excluded_service)
     if filter_label == "Все":
@@ -782,7 +791,8 @@ async def _send_code_delivery(
                     text="\u041f\u043e\u043b\u0443\u0447\u0438\u0442\u044c \u0441\u0435\u043a\u0440\u0435\u0442\u043d\u043e\u0435 \u0447\u0438\u0441\u043b\u043e \u0441\u043d\u043e\u0432\u0430",
                     callback_data=f"arc:{account.id}:{chat_id}:{requester_user_id}:{reply_to_message_id or 0}",
                 )
-            ]
+            ],
+            [InlineKeyboardButton(text="Не встал", callback_data=f"anf:{account.id}:{chat_id}:{requester_user_id}")],
         ]
     )
     if reply_to_message_id is None:
@@ -826,6 +836,8 @@ async def _poll_new_telegram_code_message(
     current = get_account(config, account.id)
     if not current:
         return None, None, True
+    if current.account_stage == "failed":
+        return current, None, True
     try:
         session_path = Path(current.session_path)
         if not session_path.exists():
@@ -973,6 +985,7 @@ async def _watch_requested_account_codes(
                         reply_to_message_id=reply_to_message_id,
                     )
                     seen_keys.setdefault(account.id, set()).add(code_message.key)
+                    record_failure_recipient(config, current.id, requester_user_id)
                     pending_ids.discard(account.id)
                     code_received_ids.add(account.id)
                     record_issue_delivery(config, current.id)
@@ -1181,7 +1194,7 @@ async def _show_account_page(callback: CallbackQuery, config: Config, origin: st
             account_stage=stage,
         )
 
-    title = "Хранилище"
+    title = f"Хранилище · {_stage_title(stage)}" if stage else "Хранилище"
     if total == 0:
         text = f"{title}\n\nАккаунтов пока нет."
     else:
@@ -1348,7 +1361,10 @@ async def show_common_account_sections(callback: CallbackQuery, config: Config) 
     clean_count, issued_count = _common_account_counts(config)
     await callback.message.edit_text(
         "Хранилище",
-        reply_markup=common_storage_sections_menu(clean_count=clean_count, issued_count=issued_count),
+        reply_markup=common_storage_sections_menu(
+            clean_count=clean_count, issued_count=issued_count,
+            failed_count=count_accounts_by_stage(config, account_stage="failed"),
+        ),
     )
     await callback.answer()
 
@@ -2319,6 +2335,9 @@ async def request_account_code(callback: CallbackQuery, config: Config, bot: Bot
     if not account:
         await callback.answer("\u0410\u043a\u043a\u0430\u0443\u043d\u0442 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d.", show_alert=True)
         return
+    if account.account_stage == "failed":
+        await callback.answer("Аккаунт в разделе «Не встал».", show_alert=True)
+        return
     session_path = Path(account.session_path)
     if not session_path.exists():
         await callback.answer("\u0410\u043a\u043a\u0430\u0443\u043d\u0442 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u0435\u043d.", show_alert=True)
@@ -2342,6 +2361,10 @@ async def request_account_code(callback: CallbackQuery, config: Config, bot: Bot
     if not current:
         await callback.message.answer("\u0410\u043a\u043a\u0430\u0443\u043d\u0442 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d.", reply_to_message_id=expected_reply_to_message_id)
         return
+    latest_account = get_account(config, account_id)
+    if latest_account and latest_account.account_stage == "failed":
+        await callback.message.answer("Аккаунт перенесён в «Не встал».", reply_to_message_id=expected_reply_to_message_id)
+        return
     if terminal:
         await callback.message.answer("\u0410\u043a\u043a\u0430\u0443\u043d\u0442 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u0435\u043d \u0434\u043b\u044f \u043f\u043e\u0438\u0441\u043a\u0430 \u0441\u0435\u043a\u0440\u0435\u0442\u043d\u044b\u0445 \u0447\u0438\u0441\u0435\u043b.", reply_to_message_id=expected_reply_to_message_id)
         return
@@ -2360,6 +2383,7 @@ async def request_account_code(callback: CallbackQuery, config: Config, bot: Bot
             requester_user_id=expected_user_id,
             reply_to_message_id=expected_reply_to_message_id,
         )
+        record_failure_recipient(config, current.id, expected_user_id)
         record_issue_delivery(config, current.id)
     except Exception as exc:
         logger.warning("Cannot send retry Telegram code for account %s: %s", account_id, exc)
@@ -2439,8 +2463,8 @@ async def download_common_stage_zip(callback: CallbackQuery, config: Config, bot
     excluded_service: str | None = None
     if stage == "clean":
         accounts = _clean_issueable_accounts(config)
-    elif stage == "issued":
-        accounts = list_accounts_by_scope(config, account_stage="issued")
+    elif stage in {"issued", "failed"}:
+        accounts = list_accounts_by_scope(config, account_stage=stage)
     else:
         await callback.answer("Неизвестный раздел.", show_alert=True)
         return
@@ -2514,7 +2538,10 @@ async def confirm_delete_account(callback: CallbackQuery, config: Config) -> Non
             f"Файлов удалено с сервера: {removed_files}\n\n"
             f"Хранилище\nЧистые: {clean_count}\nВыданные: {issued_count}"
         ),
-        reply_markup=common_storage_sections_menu(clean_count=clean_count, issued_count=issued_count),
+        reply_markup=common_storage_sections_menu(
+            clean_count=clean_count, issued_count=issued_count,
+            failed_count=count_accounts_by_stage(config, account_stage="failed"),
+        ),
     )
     await callback.answer(f"Удалено из {_stage_title(stage)}.")
 
@@ -2528,8 +2555,8 @@ async def ask_delete_common_stage(callback: CallbackQuery, config: Config) -> No
     excluded_service: str | None = None
     if stage == "clean":
         total = len(_clean_issueable_accounts(config))
-    elif stage == "issued":
-        total = count_accounts_by_stage(config, account_stage="issued")
+    elif stage in {"issued", "failed"}:
+        total = count_accounts_by_stage(config, account_stage=stage)
     else:
         await callback.answer("Неизвестный раздел.", show_alert=True)
         return
@@ -2559,14 +2586,14 @@ async def confirm_delete_common_stage(callback: CallbackQuery, config: Config) -
             await callback.answer("В этом разделе нет аккаунтов.", show_alert=True)
             return
         removed_files = _delete_local_account_files(config, accounts)
-        removed_rows = delete_accounts_by_stage(config, excluded_account_stage=("issued", "processing"))
-    elif stage == "issued":
-        accounts = list_accounts_by_scope(config, account_stage="issued")
+        removed_rows = delete_accounts_by_stage(config, excluded_account_stage=("issued", "processing", "failed"))
+    elif stage in {"issued", "failed"}:
+        accounts = list_accounts_by_scope(config, account_stage=stage)
         if not accounts:
             await callback.answer("В этом разделе нет аккаунтов.", show_alert=True)
             return
         removed_files = _delete_local_account_files(config, accounts)
-        removed_rows = delete_accounts_by_stage(config, account_stage="issued")
+        removed_rows = delete_accounts_by_stage(config, account_stage=stage)
     else:
         await callback.answer("Неизвестный раздел.", show_alert=True)
         return
@@ -2578,7 +2605,10 @@ async def confirm_delete_common_stage(callback: CallbackQuery, config: Config) -
             f"Файлов удалено с сервера: {removed_files}\n\n"
             f"Хранилище\nЧистые: {clean_count}\nВыданные: {issued_count}"
         ),
-        reply_markup=common_storage_sections_menu(clean_count=clean_count, issued_count=issued_count),
+        reply_markup=common_storage_sections_menu(
+            clean_count=clean_count, issued_count=issued_count,
+            failed_count=count_accounts_by_stage(config, account_stage="failed"),
+        ),
     )
     await callback.answer("Раздел очищен.")
 

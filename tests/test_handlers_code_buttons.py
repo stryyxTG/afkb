@@ -57,6 +57,10 @@ class CodeButtonTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(button.callback_data.startswith("arc:"))
         self.assertLessEqual(len(button.callback_data.encode("utf-8")), 64)
         self.assertTrue(button.callback_data.endswith(":987654321"))
+        failure = kwargs["reply_markup"].inline_keyboard[1][0]
+        self.assertEqual(failure.text, "Не встал")
+        self.assertEqual(failure.callback_data, "anf:1234567890:-1001234567890123:1234567890123")
+        self.assertLessEqual(len(failure.callback_data.encode("utf-8")), 64)
 
 
 
@@ -140,7 +144,7 @@ class CodeButtonTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             session_path = Path(tmpdir) / "account.session"
             session_path.write_bytes(b"session")
-            account = SimpleNamespace(id=7, session_path=str(session_path))
+            account = SimpleNamespace(id=7, session_path=str(session_path), account_stage="issued")
             old = TelegramCodeMessage("11111", "telegram:10:0", started_at)
             newest = TelegramCodeMessage("22222", "telegram:11:0", started_at + timedelta(seconds=1))
             with patch("tglol.handlers.get_account", return_value=account), patch(
