@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import suppress
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
@@ -49,6 +50,8 @@ def client_for(
     api_id: int,
     api_hash: str,
     runtime: dict[str, str],
+    *,
+    auto_reconnect: bool = False,
 ) -> TelegramClient:
     proxy = runtime.get("proxy")
     proxy_kwargs = proxy_to_telethon(proxy)
@@ -78,9 +81,30 @@ def client_for(
         request_retries=6,
         retry_delay=1,
         timeout=12,
-        auto_reconnect=False,
+        auto_reconnect=auto_reconnect,
         **proxy_kwargs,
     )
+
+
+async def _login_rpc(awaitable):
+    try:
+        return await asyncio.wait_for(awaitable, timeout=90)
+    except asyncio.TimeoutError as exc:
+        raise ConnectionError(
+            "Telegram не ответил за 90 секунд. Проверь прокси и повтори текущий шаг входа."
+        ) from exc
+
+
+@asynccontextmanager
+async def _login_client(session_path, api_id, api_hash, runtime):
+    client = client_for(session_path, api_id, api_hash, runtime, auto_reconnect=True)
+    try:
+        await _login_rpc(client.connect())
+        yield client
+    finally:
+        # connect() can fail after opening the session or a proxy socket.
+        # Always close them, including when the caller cancels the login.
+        await client.disconnect()
 
 
 async def send_code(
@@ -90,11 +114,9 @@ async def send_code(
     api_hash: str,
     runtime: dict[str, str],
 ) -> CodeRequest:
-    client = client_for(session_path, api_id, api_hash, runtime)
-    await client.connect()
-    try:
-        if await client.is_user_authorized():
-            me = await client.get_me()
+    async with _login_client(session_path, api_id, api_hash, runtime) as client:
+        if await _login_rpc(client.is_user_authorized()):
+            me = await _login_rpc(client.get_me())
             logger.info("Telegram session is already authorized: phone=%s", phone)
             return CodeRequest(
                 phone_code_hash=None,
@@ -106,7 +128,7 @@ async def send_code(
                 user=me,
             )
 
-        sent = await client.send_code_request(phone)
+        sent = await _login_rpc(client.send_code_request(phone))
         logger.info(
             "Telegram login code requested: phone=%s delivery=%s next=%s timeout=%s length=%s",
             phone,
@@ -122,8 +144,6 @@ async def send_code(
             timeout=sent.timeout,
             code_length=getattr(sent.type, "length", None),
         )
-    finally:
-        await client.disconnect()
 
 
 async def sign_in_code(
@@ -135,16 +155,14 @@ async def sign_in_code(
     api_hash: str,
     runtime: dict[str, str],
 ) -> User:
-    client = client_for(session_path, api_id, api_hash, runtime)
-    await client.connect()
-    try:
-        await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
-        me = await client.get_me()
+    async with _login_client(session_path, api_id, api_hash, runtime) as client:
+        # A previous attempt may have succeeded before the proxy dropped its reply.
+        if not await _login_rpc(client.is_user_authorized()):
+            await _login_rpc(client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash))
+        me = await _login_rpc(client.get_me())
         if me is None:
             raise RuntimeError("Login succeeded but account info is empty")
         return me
-    finally:
-        await client.disconnect()
 
 
 async def sign_in_password(
@@ -154,16 +172,13 @@ async def sign_in_password(
     api_hash: str,
     runtime: dict[str, str],
 ) -> User:
-    client = client_for(session_path, api_id, api_hash, runtime)
-    await client.connect()
-    try:
-        await client.sign_in(password=password)
-        me = await client.get_me()
+    async with _login_client(session_path, api_id, api_hash, runtime) as client:
+        if not await _login_rpc(client.is_user_authorized()):
+            await _login_rpc(client.sign_in(password=password))
+        me = await _login_rpc(client.get_me())
         if me is None:
             raise RuntimeError("Login succeeded but account info is empty")
         return me
-    finally:
-        await client.disconnect()
 
 
 def _decode_telegram_json(value: Any) -> Any:
