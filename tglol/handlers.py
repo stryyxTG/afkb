@@ -1044,9 +1044,11 @@ async def _give_out_accounts(message: Message, bot: Bot, config: Config) -> None
     requested = _parse_trigger_request_count(
         message.text or "", config.trigger_word, config.trigger_max_accounts
     )
-    worker_request_id = (
-        record_worker_request(config, requester_id, requested)
-        if config.workers_enabled and is_worker else None
+    worker_request_id = record_worker_request(
+        config, requester_id, requested,
+        first_name=getattr(message.from_user, "first_name", None) or "Без имени",
+        last_name=getattr(message.from_user, "last_name", None),
+        username=getattr(message.from_user, "username", None),
     )
     requested_count = requested
 

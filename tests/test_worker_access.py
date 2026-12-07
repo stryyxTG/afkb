@@ -58,21 +58,24 @@ class WorkerAccessTests(unittest.IsolatedAsyncioTestCase):
         await middleware(handler, event, {"config": self.config, "event_from_user": event.from_user})
         handler.assert_awaited_once()
 
-    async def test_disabled_workers_do_not_record_worker_request(self):
+    async def test_disabled_workers_record_request_without_granting_access(self):
         object.__setattr__(self.config, "workers_enabled", False)
         message = SimpleNamespace(from_user=SimpleNamespace(id=2), text="?? 10", answer=AsyncMock())
         await _give_out_accounts(message, SimpleNamespace(), self.config)
-        self.assertEqual(worker_activity_stats(self.config), {})
+        self.assertEqual(worker_activity_stats(self.config)[2]["requests"], 1)
+        self.assertIsNone(get_worker(self.config, 2))
         message.answer.assert_awaited_once()
 
-    async def test_disabled_workers_report_only_global_issue_count(self):
+    async def test_disabled_workers_report_contains_recipient_deliveries(self):
         account_id = self.add_account("40001")
         record_issue_delivery(self.config, account_id)
+        request = record_worker_request(self.config, 2, 1, first_name="Member", username="member")
+        record_worker_delivery(self.config, request, get_account(self.config, account_id))
         object.__setattr__(self.config, "workers_enabled", False)
         message = SimpleNamespace(answer=AsyncMock(), answer_document=AsyncMock())
         await send_delivery_report(message, self.config)
-        self.assertIn("1", message.answer.await_args.args[0])
-        message.answer_document.assert_not_awaited()
+        message.answer_document.assert_awaited_once()
+        self.assertIn("40001", delivery_report_text(self.config))
         clear_worker_activity(self.config)
         self.assertEqual(issued_activity_count(self.config), 0)
 
@@ -156,6 +159,8 @@ class WorkerAccessTests(unittest.IsolatedAsyncioTestCase):
         text, markup = listing(self.config)
         self.assertIn("@test_worker", markup.inline_keyboard[0][0].text)
         self.grant(username="<bad>")
+        request = record_worker_request(self.config, 2, 1)
+        record_worker_delivery(self.config, request, get_account(self.config, self.add_account("40001")))
         text, _ = listing(self.config, statistics=True)
         self.assertIn("&lt;bad&gt;", text)
         self.assertNotIn("<bad>", text)

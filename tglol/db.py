@@ -50,6 +50,12 @@ CREATE TABLE IF NOT EXISTS worker_activity (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS worker_activity_user ON worker_activity(worker_id);
+CREATE TABLE IF NOT EXISTS stats_users (
+    user_id INTEGER PRIMARY KEY,
+    first_name TEXT NOT NULL,
+    last_name TEXT,
+    username TEXT
+);
 CREATE TABLE IF NOT EXISTS worker_deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     activity_id INTEGER NOT NULL,
@@ -878,15 +884,24 @@ def issued_activity_count(config: Config) -> int:
     return int(row["total"])
 
 
-def record_worker_request(config: Config, user_id: int, requested_count: int) -> int | None:
+def record_worker_request(
+    config: Config, user_id: int, requested_count: int, *,
+    first_name: str | None = None, last_name: str | None = None, username: str | None = None,
+) -> int:
     """Record one accepted trigger, including requests when the stock is empty."""
     with connect(config) as connection:
+        if first_name is not None:
+            connection.execute(
+                "INSERT INTO stats_users (user_id, first_name, last_name, username) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET first_name=excluded.first_name, "
+                "last_name=excluded.last_name, username=excluded.username",
+                (user_id, first_name, last_name, username),
+            )
         cursor = connection.execute(
-            "INSERT INTO worker_activity (worker_id, requested_count) "
-            "SELECT user_id, ? FROM workers WHERE user_id = ?",
-            (requested_count, user_id),
+            "INSERT INTO worker_activity (worker_id, requested_count) VALUES (?, ?)",
+            (user_id, requested_count),
         )
-        return int(cursor.lastrowid) if cursor.rowcount else None
+        return int(cursor.lastrowid)
 
 
 def record_worker_delivery(config: Config, request_id: int, account: Account | None = None) -> None:
@@ -924,10 +939,13 @@ def list_worker_deliveries(config: Config, user_id: int | None = None) -> list[W
     with connect(config) as connection:
         rows = connection.execute(
             f"""
-            SELECT d.worker_id, w.first_name, w.last_name, w.username,
+            SELECT d.worker_id, COALESCE(s.first_name, w.first_name, 'Без имени') AS first_name,
+                   CASE WHEN s.user_id IS NOT NULL THEN s.last_name ELSE w.last_name END AS last_name,
+                   CASE WHEN s.user_id IS NOT NULL THEN s.username ELSE w.username END AS username,
                    d.account_id, d.phone, d.delivered_at
             FROM worker_deliveries d
-            JOIN workers w ON w.user_id = d.worker_id
+            LEFT JOIN workers w ON w.user_id = d.worker_id
+            LEFT JOIN stats_users s ON s.user_id = d.worker_id
             {clauses}
             ORDER BY d.id
             """,
@@ -958,6 +976,9 @@ def clear_worker_activity(config: Config, user_id: int | None = None) -> None:
 
 def revoke_worker_access(config: Config, user_id: int) -> None:
     with connect(config) as connection:
-        connection.execute("DELETE FROM worker_deliveries WHERE worker_id = ?", (user_id,))
-        connection.execute("DELETE FROM worker_activity WHERE worker_id = ?", (user_id,))
+        connection.execute(
+            "INSERT OR IGNORE INTO stats_users (user_id, first_name, last_name, username) "
+            "SELECT user_id, first_name, last_name, username FROM workers WHERE user_id = ?",
+            (user_id,),
+        )
         connection.execute("DELETE FROM workers WHERE user_id = ?", (user_id,))

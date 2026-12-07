@@ -4,3 +4,5 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.test-deps/
+.publish-afkb/

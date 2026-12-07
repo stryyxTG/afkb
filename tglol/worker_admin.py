@@ -9,7 +9,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from tglol.config import Config, set_admin_ids
 from tglol.db import (
     clear_worker_activity, get_worker, list_workers, revoke_worker_access,
-    save_worker, worker_activity_stats, list_worker_deliveries, issued_activity_count,
+    save_worker, list_worker_deliveries,
 )
 from tglol.handlers import _parse_telegram_user_id, _resolve_worker_identity
 from tglol.states import AddAdmin, AddWorker
@@ -37,6 +37,7 @@ def keyboard(*buttons):
 
 def menu():
     return keyboard(
+        ("Статистика получателей", "workers:stats:0"),
         ("Список воркеров", "workers:list:0"),
         ("Добавить по ID", "workers:add"),
         ("\u0421\u043a\u0430\u0447\u0430\u0442\u044c \u0432\u044b\u0434\u0430\u0447\u0438 TXT", "workers:report"),
@@ -58,42 +59,87 @@ def worker_label(worker):
     return f"@{worker.username}" if worker.username else name or "Без имени"
 
 
-def stats_text(stats):
-    return (
-        f"Запросов: <b>{stats.get('requests', 0)}</b>\n"
-        f"Запрошено аккаунтов: <b>{stats.get('requested', 0)}</b>\n"
-        f"Аккаунтов с отправленным кодом: <b>{stats.get('delivered', 0)}</b>"
-    )
-
-
 def listing(config: Config, page: int = 0, *, statistics: bool = False):
-    if statistics and not config.workers_enabled:
-        return (
-            f"<b>\u0412\u044b\u0434\u0430\u0447\u0438</b>\n\u0412\u044b\u0434\u0430\u043d\u043e \u0441 \u043f\u043e\u0441\u043b\u0435\u0434\u043d\u0435\u0433\u043e \u0441\u0431\u0440\u043e\u0441\u0430: <b>{issued_activity_count(config)}</b>",
-            keyboard(("\u041c\u0435\u043d\u044e \u0432\u043e\u0440\u043a\u0435\u0440\u043e\u0432", "workers:menu")),
-        )
+    if statistics:
+        return recipients_listing(config, page)
     workers = list_workers(config)
     pages = max(1, (len(workers) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, pages - 1))
-    stats = worker_activity_stats(config) if statistics else {}
     selected = workers[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
-    title = "Статистика воркеров" if statistics else "Воркеры"
-    lines = [f"<b>{title}</b> · {len(workers)}", f"Страница {page + 1}/{pages}"]
+    lines = [f"<b>Воркеры</b> · {len(workers)}", f"Страница {page + 1}/{pages}"]
     buttons = []
     for worker in selected:
         buttons.append((f"{worker_label(worker)[:40]} · {worker.user_id}", f"workers:open:{worker.user_id}"))
-        if statistics:
-            lines.append(f"\n{escape(worker_label(worker))} · <code>{worker.user_id}</code>\n"
-                         + stats_text(stats.get(worker.user_id, {})))
     if not workers:
         lines.append("Список пуст. Добавь воркера по Telegram ID.")
-    prefix = "stats" if statistics else "list"
     if page:
-        buttons.append(("‹ Назад", f"workers:{prefix}:{page - 1}"))
+        buttons.append(("‹ Назад", f"workers:list:{page - 1}"))
     if page + 1 < pages:
-        buttons.append(("Вперёд ›", f"workers:{prefix}:{page + 1}"))
+        buttons.append(("Вперёд ›", f"workers:list:{page + 1}"))
     buttons.append(("Меню воркеров", "workers:menu"))
     return "\n".join(lines), keyboard(*buttons)
+
+
+def recipient_deliveries(config: Config):
+    """Keep one entry per account and recipient, including legacy deliveries."""
+    recipients = {}
+    for item in list_worker_deliveries(config):
+        recipients.setdefault(item.worker_id, {})[item.account_id] = item
+    return recipients
+
+
+def recipients_listing(config: Config, page: int = 0):
+    recipients = recipient_deliveries(config)
+    users = sorted(recipients, key=lambda uid: (-len(recipients[uid]), uid))
+    stats_page_size = 5
+    pages = max(1, (len(users) + stats_page_size - 1) // stats_page_size)
+    page = max(0, min(page, pages - 1))
+    lines = ["<b>Статистика получателей</b>",
+             f"Получателей: {len(users)} · Аккаунтов: {sum(map(len, recipients.values()))}",
+             f"Страница {page + 1}/{pages}"]
+    buttons = []
+    for uid in users[page * stats_page_size:(page + 1) * stats_page_size]:
+        items = recipients[uid]
+        person = next(iter(items.values()))
+        name = " ".join(part for part in (person.first_name, person.last_name) if part)[:40]
+        username = f" · @{person.username[:40]}" if person.username else ""
+        lines.append(f"\n<code>{uid}</code> · {escape(name)}{escape(username)}\n"
+                     f"Взял аккаунтов: <b>{len(items)}</b>")
+        buttons.append((f"{worker_label(person)[:40]} · {uid} · {len(items)}",
+                        f"stats:phones:{uid}:0:{page}"))
+    if not users:
+        lines.append("\nПока нет аккаунтов с успешно отправленным кодом.")
+    if page:
+        buttons.append(("‹ Назад", f"workers:stats:{page - 1}"))
+    if page + 1 < pages:
+        buttons.append(("Вперёд ›", f"workers:stats:{page + 1}"))
+    buttons.extend([("Скачать TXT", "workers:report"), ("Меню", "workers:menu")])
+    return "\n".join(lines), keyboard(*buttons)
+
+
+def recipient_numbers_listing(config: Config, user_id: int, page: int = 0, back_page: int = 0):
+    items = list(recipient_deliveries(config).get(user_id, {}).values())
+    chunks = [[]]
+    size = 0
+    for item in items:
+        line = escape(item.phone or "-")
+        if size + len(line) + 1 > 3000 and chunks[-1]:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(line)
+        size += len(line) + 1
+    page = max(0, min(page, len(chunks) - 1))
+    label = escape(worker_label(items[0])[:100]) if items else "Нет выдач"
+    text = (f"<b>{label}</b> · <code>{user_id}</code>\n"
+            f"Взял аккаунтов: <b>{len(items)}</b>\n"
+            f"Страница {page + 1}/{len(chunks)}\n\n" + "\n".join(chunks[page]))
+    buttons = []
+    if page:
+        buttons.append(("‹ Назад", f"stats:phones:{user_id}:{page - 1}:{back_page}"))
+    if page + 1 < len(chunks):
+        buttons.append(("Вперёд ›", f"stats:phones:{user_id}:{page + 1}:{back_page}"))
+    buttons.append(("К статистике", f"workers:stats:{back_page}"))
+    return text, keyboard(*buttons)
 
 
 def admins_listing(config: Config):
@@ -123,13 +169,6 @@ def delivery_report_text(config: Config, user_id: int | None = None) -> str:
 
 
 async def send_delivery_report(message: Message, config: Config, user_id: int | None = None) -> None:
-    if not config.workers_enabled:
-        count = issued_activity_count(config)
-        await message.answer(
-            f"\u0412\u044b\u0434\u0430\u043d\u043e \u0441 \u043f\u043e\u0441\u043b\u0435\u0434\u043d\u0435\u0433\u043e \u0441\u0431\u0440\u043e\u0441\u0430: <b>{count}</b>",
-            parse_mode="HTML",
-        )
-        return
     report = delivery_report_text(config, user_id)
     if not report:
         await message.answer("\u0412 \u0441\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043a\u0435 \u043f\u043e\u043a\u0430 \u043d\u0435\u0442 \u0440\u0435\u0430\u043b\u044c\u043d\u043e \u0432\u044b\u0434\u0430\u043d\u043d\u044b\u0445 \u043d\u043e\u043c\u0435\u0440\u043e\u0432.")
@@ -142,7 +181,7 @@ async def send_delivery_report(message: Message, config: Config, user_id: int | 
 
 
 def reset_prompt(target):
-    scope = "всех воркеров" if target == "all" else "этого воркера"
+    scope = "всех получателей" if target == "all" else "этого получателя"
     return (
         f"Сбросить статистику {scope}? Доступ и аккаунты сохранятся.",
         keyboard(("Да, сбросить", f"workers:reset_confirm:{target}"),
@@ -246,7 +285,23 @@ async def workers_command(message: Message, state: FSMContext):
 @router.message(Command("stats"))
 async def stats_command(message: Message, state: FSMContext, config: Config):
     await state.clear()
-    await send_delivery_report(message, config)
+    text, markup = recipients_listing(config)
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("stats:phones:"))
+async def show_recipient_numbers(callback: CallbackQuery, config: Config):
+    try:
+        _, _, raw_user_id, raw_page, raw_back = callback.data.split(":")
+        user_id, page, back_page = int(raw_user_id), int(raw_page), int(raw_back)
+        if user_id <= 0:
+            raise ValueError()
+    except (ValueError, TypeError):
+        await callback.answer("Некорректная страница.", show_alert=True)
+        return
+    text, markup = recipient_numbers_listing(config, user_id, page, max(0, back_page))
+    await callback.answer()
+    await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
 
 
 @router.message(Command("reset"))
@@ -331,12 +386,8 @@ async def show_worker(callback: CallbackQuery, config: Config):
     if not worker:
         await callback.answer("\u0412\u043e\u0440\u043a\u0435\u0440 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d.", show_alert=True)
         return
-    delivered_count = len(list_worker_deliveries(config, user_id))
-    statistic = (
-        f"\u0412\u044b\u0434\u0430\u043d\u043e \u0441 \u043f\u043e\u0441\u043b\u0435\u0434\u043d\u0435\u0433\u043e \u0441\u0431\u0440\u043e\u0441\u0430: <b>{issued_activity_count(config)}</b>"
-        if not config.workers_enabled
-        else f"\u0420\u0435\u0430\u043b\u044c\u043d\u043e \u0432\u044b\u0434\u0430\u043d\u043e: <b>{delivered_count}</b>"
-    )
+    delivered_count = len(recipient_deliveries(config).get(user_id, {}))
+    statistic = f"Реально выдано: <b>{delivered_count}</b>"
     await callback.answer()
     await callback.message.edit_text(
         f"<b>{escape(worker_label(worker))}</b>\nID: <code>{user_id}</code>\n\n{statistic}",
@@ -369,7 +420,7 @@ async def manage_worker(callback: CallbackQuery, config: Config):
         text, markup = "Статистика сброшена. Доступ и аккаунты сохранены.", menu()
     elif action == "revoke_ask":
         worker = get_worker(config, user_id)
-        text = f"Забрать доступ у {escape(worker_label(worker))} ({user_id})? Его статистика будет удалена."
+        text = f"Забрать доступ у {escape(worker_label(worker))} ({user_id})? Статистика сохранится."
         markup = keyboard(("Да, забрать доступ", f"workers:revoke_confirm:{user_id}"),
                           ("Отмена", f"workers:open:{user_id}"))
     else:

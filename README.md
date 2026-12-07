@@ -91,8 +91,10 @@ Use /admins to view the administrator list, grant access by Telegram ID, or revo
 
 Only listed workers and bot admins may request accounts in `TRIGGER_CHAT_ID`. Workers do not have access to the admin menu. There are no per-worker quotas; each trigger requests at most 15 accounts.
 
-`/stats` sends a TXT file with only real deliveries: every phone number for which the code was successfully sent, the requesting worker, their Telegram ID, and the delivery time. Numbers without a delivered code are excluded. Resetting worker statistics clears this delivery journal too.
+`/stats` shows all recipients with their Telegram ID, name, username (when available), and account count. Tracking works with workers enabled or disabled, including administrators and users who have never been added as workers. The worker switch controls access only: disable it to allow any member of the trigger chat to request accounts.
 
-Statistics can be reset for one worker or everyone (also via `/reset`), with confirmation. Reset preserves access and accounts; pending requests from before the reset do not repopulate the cleared statistics. Revoking a worker removes their statistics. Data is stored in SQLite and survives restarts.
+Only accounts with a successfully delivered code count. Repeated codes for the same account do not increase its recipient's account count. Inline recipient buttons open phone numbers, one per line, with pagination and a return button. Recipient lists are paginated too. The TXT export remains available from the statistics screen. These views are restricted to bot administrators.
+
+Statistics can be reset for one worker or everyone (also via `/reset`), with confirmation. Reset preserves access and accounts; pending requests from before the reset do not repopulate the cleared statistics. Revoking a worker preserves their statistics. Data is stored in SQLite and survives restarts. Existing delivery records remain visible; historical deliveries that were never linked to a recipient cannot be attributed retroactively.
 
 In a batch, each account moves to `issued` only after its code is delivered. Accounts still awaiting a code stay reserved; those without a delivered code return to their original stage when the watcher finishes (normally after 10 minutes).
